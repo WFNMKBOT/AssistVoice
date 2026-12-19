@@ -10,50 +10,55 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.speech.RecognitionListener as AndroidRecListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
+import org.vosk.android.RecognitionListener as VoskListener
 import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
 import java.util.Locale
 
-class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener {
+class VoiceService : Service(), TextToSpeech.OnInitListener, VoskListener {
 
     private var speechService: SpeechService? = null
     private var voskModel: Model? = null
+    private var idRecognizer: SpeechRecognizer? = null
+    private lateinit var idIntent: Intent
     private lateinit var tts: TextToSpeech
+
     private val installedApps = mutableMapOf<String, String>()
     private val handler = Handler(Looper.getMainLooper())
-
     private var isAwake = false
-    private val idleTimeoutMs = 120_000L
+    private val idleTimeoutMs = 60_000L
 
     private val sleepRunnable = Runnable {
-        if (isAwake) {
-            isAwake = false
-            speak("Mode tidur aktif")
-            sendLog("OFF (Standby panggil: 'Assisten')")
-        }
+        if (isAwake) goBackToStandby("Mode tidur aktif")
     }
 
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    handler.removeCallbacks(sleepRunnable)
+                    stopIndoListener()
                     speechService?.setPause(true)
                     isAwake = false
-                    handler.removeCallbacks(sleepRunnable)
                     sendLog("Layar mati: Mic OFF total")
                 }
                 Intent.ACTION_SCREEN_ON -> {
-                    speechService?.setPause(false)
-                    sendLog(if (isAwake) "ON -> Silakan beri perintah" else "Standby panggil: 'Assisten'")
+                    if (!isAwake) {
+                        speechService?.setPause(false)
+                        sendLog("Standby! Panggil: 'Computer' / 'Jarvis'")
+                    }
                 }
             }
         }
@@ -64,6 +69,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         tts = TextToSpeech(this, this)
         scanAllInstalledApps()
         startForegroundNotification()
+        setupIndoSpeechRecognizer()
 
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
@@ -76,9 +82,9 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         sendLog(
-            if (speechService == null) "Memuat mesin suara..."
-            else if (isAwake) "ON! Ucapkan 'Buka [Aplikasi]'"
-            else "Standby! Panggil 'Assisten' (${installedApps.size} app)"
+            if (voskModel == null) "Memuat mesin wake-word..."
+            else if (isAwake) "ON (Bahasa Indonesia): Ucapkan perintah..."
+            else "Standby! Panggil: 'Computer' atau 'Jarvis'"
         )
         return START_STICKY
     }
@@ -97,9 +103,12 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         sendBroadcast(i)
     }
 
-    private fun speak(text: String) {
+    private fun speak(text: String, resumeIndoAfter: Boolean = false) {
         sendLog("Asisten: $text")
         tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, null)
+        if (resumeIndoAfter && isAwake) {
+            handler.postDelayed({ startIndoListener() }, 1200)
+        }
     }
 
     private fun startForegroundNotification() {
@@ -114,7 +123,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         }
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("WFN Smart Assistant")
-            .setContentText("Panggil 'Assisten' sekali untuk mengaktifkan")
+            .setContentText("Panggil 'Computer' atau 'Jarvis' untuk mengaktifkan")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -122,89 +131,40 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         startForeground(1, notification)
     }
 
+    // 1. VOSK OFFLINE: Dikunci hanya fokus mendeteksi Wake Word Inggris
     private fun initOfflineVosk() {
-        sendLog("Mengekstrak model suara offline...")
         StorageService.unpack(this, "model-id", "model",
             { model ->
                 voskModel = model
-                val rec = Recognizer(model, 16000.0f)
+                // Grammar list: Vosk hanya fokus mencocokkan kata pemicu ini -> super akurat!
+                val grammar = "[\"computer\", \"jarvis\", \"assistant\", \"[unk]\"]"
+                val rec = Recognizer(model, 16000.0f, grammar)
                 speechService = SpeechService(rec, 16000.0f)
                 speechService?.startListening(this)
-                sendLog("Standby Aktif! Panggil: 'Assisten'")
+                sendLog("Standby Aktif! Panggil: 'Computer' / 'Jarvis'")
             },
-            { exception ->
-                sendLog("Gagal memuat model: ${exception.message}")
-            }
+            { e -> sendLog("Gagal memuat model: ${e.message}") }
         )
     }
 
     override fun onPartialResult(hypothesis: String?) {
+        if (isAwake) return
         val text = parseVoskJson(hypothesis)
-        if (text.isEmpty()) return
-
-        if (!isAwake) {
-            sendLog("Standby dengar: \"$text\"")
-            if (hasWakeWord(text)) {
-                wakeUpAssistant()
-            }
-        } else {
-            sendLog("ON dengar: \"$text\"")
-        }
+        if (hasWakeWord(text)) wakeUpAssistant()
     }
 
     override fun onResult(hypothesis: String?) {
+        if (isAwake) return
         val text = parseVoskJson(hypothesis)
-        if (text.isEmpty()) return
-
-        if (!isAwake) {
-            sendLog("Standby hasil: \"$text\"")
-            if (hasWakeWord(text)) {
-                wakeUpAssistant()
-            }
-            return
-        }
-
-        resetIdleTimer()
-
-        val cleanCmd = stripWakeWord(text)
-        if (cleanCmd.isEmpty()) return
-
-        if (Regex("^(tidur|matikan|istirahat|off|stop|berhenti|sleep)$").matches(cleanCmd)) {
-            isAwake = false
-            handler.removeCallbacks(sleepRunnable)
-            speak("Siap, asisten istirahat")
-            sendLog("OFF (Standby panggil: 'Assisten')")
-            return
-        }
-
-        processVoiceCommand(cleanCmd)
+        if (hasWakeWord(text)) wakeUpAssistant()
     }
 
     override fun onFinalResult(hypothesis: String?) {}
-    override fun onError(e: Exception?) {
-        sendLog("Error audio: ${e?.message}")
-    }
+    override fun onError(e: Exception?) {}
     override fun onTimeout() {}
 
-    private fun wakeUpAssistant() {
-        isAwake = true
-        speak("Ya, siap")
-        sendLog("ON! Sekarang ucapkan 'Buka [Nama Aplikasi]'")
-        resetIdleTimer()
-    }
-
-    private fun resetIdleTimer() {
-        handler.removeCallbacks(sleepRunnable)
-        handler.postDelayed(sleepRunnable, idleTimeoutMs)
-    }
-
-    // Wake word cukup 1 kata: "Assisten" / "Assistant" / "Asisten" / "Assist"
     private fun hasWakeWord(text: String): Boolean {
-        return Regex("\\b(assistant|assisten|asisten|assist|asis|exist)\\b").containsMatchIn(text)
-    }
-
-    private fun stripWakeWord(text: String): String {
-        return text.replace(Regex("\\b(assistant|assisten|asisten|assist|asis|exist)\\b"), "").trim()
+        return Regex("\\b(computer|jarvis|assistant)\\b").containsMatchIn(text)
     }
 
     private fun parseVoskJson(jsonStr: String?): String {
@@ -215,6 +175,91 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         } catch (e: Exception) {
             ""
         }
+    }
+
+    // 2. ANDROID SPEECH RECOGNIZER (id-ID): Aktif saat ON untuk Bahasa Indonesia jernih
+    private fun setupIndoSpeechRecognizer() {
+        idIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+
+        idRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : AndroidRecListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    sendLog("ON (Indo) -> Silakan bicara...")
+                }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+
+                override fun onError(error: Int) {
+                    if (isAwake) {
+                        handler.postDelayed({ startIndoListener() }, 400)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull() ?: return
+                    sendLog("Mendengar: \"$text\"")
+                }
+
+                override fun onResults(results: Bundle?) {
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val text = matches?.firstOrNull()?.lowercase(Locale.ROOT)?.trim() ?: ""
+                    if (text.isNotEmpty()) {
+                        sendLog("Perintah: \"$text\"")
+                        resetIdleTimer()
+                        processVoiceCommand(text)
+                    }
+                    if (isAwake) {
+                        handler.postDelayed({ startIndoListener() }, 600)
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
+    }
+
+    private fun startIndoListener() {
+        if (!isAwake) return
+        try {
+            idRecognizer?.cancel()
+            idRecognizer?.startListening(idIntent)
+        } catch (_: Exception) {}
+    }
+
+    private fun stopIndoListener() {
+        try {
+            idRecognizer?.cancel()
+        } catch (_: Exception) {}
+    }
+
+    private fun wakeUpAssistant() {
+        if (isAwake) return
+        isAwake = true
+        // Jeda mic Vosk agar mic dipakai penuh oleh recognizer Bahasa Indonesia
+        speechService?.setPause(true)
+        speak("Ya, siap", resumeIndoAfter = true)
+        resetIdleTimer()
+    }
+
+    private fun goBackToStandby(voiceMsg: String) {
+        isAwake = false
+        handler.removeCallbacks(sleepRunnable)
+        stopIndoListener()
+        speechService?.setPause(false)
+        speak(voiceMsg, resumeIndoAfter = false)
+        sendLog("OFF (Standby panggil: 'Computer' / 'Jarvis')")
+    }
+
+    private fun resetIdleTimer() {
+        handler.removeCallbacks(sleepRunnable)
+        handler.postDelayed(sleepRunnable, idleTimeoutMs)
     }
 
     private fun scanAllInstalledApps() {
@@ -233,38 +278,38 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
 
             if (pkgName.contains("mobile.legends") || appName.contains("mobile legend")) {
                 installedApps["ml"] = pkgName
-                installedApps["emel"] = pkgName
-                installedApps["m l"] = pkgName
                 installedApps["mobile legend"] = pkgName
                 installedApps["mobile legends"] = pkgName
             }
             if (pkgName == "com.whatsapp") {
                 installedApps["wa"] = pkgName
-                installedApps["w a"] = pkgName
                 installedApps["whatsapp"] = pkgName
-                installedApps["what's up"] = pkgName
             }
             if (pkgName == "com.google.android.youtube") {
                 installedApps["yt"] = pkgName
                 installedApps["youtube"] = pkgName
-                installedApps["you tube"] = pkgName
             }
             if (pkgName.contains("freefire") || appName.contains("free fire")) {
                 installedApps["ff"] = pkgName
-                installedApps["f f"] = pkgName
                 installedApps["free fire"] = pkgName
             }
         }
     }
 
     private fun processVoiceCommand(rawInput: String) {
+        if (Regex("^(tidur|matikan|istirahat|off|stop|berhenti|selesai)$").matches(rawInput)) {
+            goBackToStandby("Siap, asisten istirahat")
+            return
+        }
+
         val clean = rawInput
             .replace(Regex("\\b(tolong|coba|dong|deh|ya|aplikasi|apk|game)\\b"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        if (clean.contains("youtube") && (clean.startsWith("cari") || clean.startsWith("putar") || clean.startsWith("search"))) {
-            val query = clean.replace(Regex("^(cariin|cari|putar|play|search)\\s+"), "")
+        // Cari di YouTube
+        if (clean.contains("youtube") && (clean.startsWith("cari") || clean.startsWith("putar"))) {
+            val query = clean.replace(Regex("^(cariin|cari|putar)\\s+"), "")
                 .replace(Regex("\\s+(di\\s+)?(youtube|yt)$"), "").trim()
             speak("Mencari $query di YouTube")
             val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")).apply {
@@ -274,6 +319,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
+        // Maps / Rute
         if (clean.startsWith("arah ke") || clean.startsWith("rute ke") || clean.startsWith("lokasi ")) {
             val loc = clean.replace(Regex("^(arah ke|rute ke|lokasi)\\s+"), "").trim()
             speak("Mengarahkan ke $loc")
@@ -284,7 +330,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
-        val openPrefix = Regex("^(buka|bukain|book a|book|jalankan|masuk|main|open)\\s+")
+        // Buka Aplikasi Apa Saja
+        val openPrefix = Regex("^(buka|bukain|jalankan|masuk|main|open)\\s+")
         if (openPrefix.containsMatchIn(clean)) {
             val targetName = clean.replace(openPrefix, "").trim()
             if (targetName.isEmpty()) return
@@ -301,7 +348,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             if (partialMatch != null) {
                 launchPackage(partialMatch.key, partialMatch.value)
             } else {
-                speak("Aplikasi $targetName tidak ditemukan")
+                speak("Aplikasi $targetName tidak ditemukan", resumeIndoAfter = true)
             }
         }
     }
@@ -319,6 +366,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     override fun onDestroy() {
         unregisterReceiver(screenReceiver)
         handler.removeCallbacksAndMessages(null)
+        stopIndoListener()
+        idRecognizer?.destroy()
         speechService?.stop()
         speechService?.shutdown()
         voskModel?.close()
