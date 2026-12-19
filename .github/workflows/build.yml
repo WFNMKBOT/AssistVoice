@@ -30,6 +30,7 @@ jobs:
           curl -fL -o model.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
           unzip -q model.zip -d app/src/main/assets/
           mv app/src/main/assets/vosk-model-small-en-us-0.15 app/src/main/assets/model-id
+          echo "wfn-vosk-model-v1" > app/src/main/assets/model-id/uuid
           rm model.zip
 
       - name: Generate Gradle Project Files
@@ -75,8 +76,8 @@ jobs:
                   applicationId "com.wfn.voicelauncher"
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "2.0"
+                  versionCode 3
+                  versionName "2.1"
               }
               buildTypes {
                   release {
@@ -91,7 +92,7 @@ jobs:
                   jvmTarget = '17'
               }
               androidResources {
-                  noCompress 'tflite', 'mdl', 'fst', 'graph', 'ivector', 'conf', 'dubm', 'ie', 'mat', 'stats'
+                  noCompress 'tflite', 'mdl', 'fst', 'graph', 'ivector', 'conf', 'dubm', 'ie', 'mat', 'stats', 'uuid'
               }
           }
           dependencies {
@@ -115,12 +116,12 @@ jobs:
           BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | tail -n 1)
           $BUILD_TOOLS/zipalign -v -p 4 app/build/outputs/apk/release/app-release-unsigned.apk app-aligned.apk
           $BUILD_TOOLS/apksigner sign --ks wfn.jks --ks-pass pass:wfn12345 --key-pass pass:wfn12345 \
-            --out WFN-VoiceLauncher-v2.0.apk app-aligned.apk
+            --out WFN-VoiceLauncher-v2.1.apk app-aligned.apk
 
       - name: Upload APK to Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v2.0.${{ github.run_number }}
-          files: WFN-VoiceLauncher-v2.0.apk
+          tag_name: v2.1.${{ github.run_number }}
+          files: WFN-VoiceLauncher-v2.1.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
