@@ -1,10 +1,15 @@
 package com.wfn.voicelauncher
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Button
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -16,6 +21,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var tvAppCount: TextView
 
+    private val logReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val msg = intent?.getStringExtra("log") ?: return
+            tvStatus.text = msg
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -24,14 +36,23 @@ class MainActivity : AppCompatActivity() {
         tvAppCount = findViewById(R.id.tvAppCount)
         val btnSpeak = findViewById<Button>(R.id.btnSpeak)
 
-        tvAppCount.text = "Mode Hands-Free Otomatis"
-        btnSpeak.text = "SERVICE AKTIF"
-        btnSpeak.isEnabled = false
+        tvAppCount.text = "Hands-Free Tanpa Tombol"
+        btnSpeak.text = "RESTART MIC"
+        btnSpeak.setOnClickListener {
+            stopService(Intent(this, VoiceService::class.java))
+            startVoiceServiceNow()
+        }
 
-        checkAndStartVoiceService()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(logReceiver, IntentFilter("WFN_VOICE_LOG"), RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(logReceiver, IntentFilter("WFN_VOICE_LOG"))
+        }
+
+        checkAllPermissions()
     }
 
-    private fun checkAndStartVoiceService() {
+    private fun checkAllPermissions() {
         val permissionsNeeded = mutableListOf<String>()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -47,7 +68,28 @@ class MainActivity : AppCompatActivity() {
 
         if (permissionsNeeded.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, permissionsNeeded.toTypedArray(), 101)
-        } else {
+            return
+        }
+
+        // Cek izin Tampil di Atas Aplikasi Lain (wajib agar background service bisa buka ML)
+        if (!Settings.canDrawOverlays(this)) {
+            tvStatus.text = "Aktifkan izin 'Muncul di atas aplikasi lain' untuk WFN Voice..."
+            val overlayIntent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(overlayIntent)
+            return
+        }
+
+        startVoiceServiceNow()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+            Settings.canDrawOverlays(this)
+        ) {
             startVoiceServiceNow()
         }
     }
@@ -58,14 +100,7 @@ class MainActivity : AppCompatActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 101 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        ) {
-            // Langsung nyala otomatis detik itu juga setelah izin mic diberikan!
-            startVoiceServiceNow()
-        } else {
-            tvStatus.text = "Izin mikrofon ditolak. Aktifkan izin mic di pengaturan HP."
-        }
+        checkAllPermissions()
     }
 
     private fun startVoiceServiceNow() {
@@ -75,6 +110,10 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(serviceIntent)
         }
-        tvStatus.text = "Mikrofon sudah menyala otomatis!\nKamu bisa keluar dari aplikasi ini dan langsung ucapkan:\n'Halo buka ML' atau 'Asisten buka YouTube'"
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(logReceiver)
+        super.onDestroy()
     }
 }
