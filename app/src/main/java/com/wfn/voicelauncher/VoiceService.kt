@@ -38,7 +38,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         if (isAwake) {
             isAwake = false
             speak("Mode tidur aktif")
-            sendLog("OFF (Standby panggil: 'Assist Wahyu')")
+            sendLog("OFF (Standby panggil: 'Assisten')")
         }
     }
 
@@ -53,7 +53,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     speechService?.setPause(false)
-                    sendLog(if (isAwake) "ON -> Silakan beri perintah" else "Standby panggil: 'Assist Wahyu'")
+                    sendLog(if (isAwake) "ON -> Silakan beri perintah" else "Standby panggil: 'Assisten'")
                 }
             }
         }
@@ -75,6 +75,11 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        sendLog(
+            if (speechService == null) "Memuat mesin suara..."
+            else if (isAwake) "ON! Ucapkan 'Buka [Aplikasi]'"
+            else "Standby! Panggil 'Assisten' (${installedApps.size} app)"
+        )
         return START_STICKY
     }
 
@@ -109,7 +114,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         }
         val notification: Notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("WFN Smart Assistant")
-            .setContentText("Panggil 'Assist Wahyu' sekali untuk mengaktifkan")
+            .setContentText("Panggil 'Assisten' sekali untuk mengaktifkan")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -118,14 +123,14 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     }
 
     private fun initOfflineVosk() {
-        sendLog("Menyiapkan mesin suara offline...")
+        sendLog("Mengekstrak model suara offline...")
         StorageService.unpack(this, "model-id", "model",
             { model ->
                 voskModel = model
                 val rec = Recognizer(model, 16000.0f)
                 speechService = SpeechService(rec, 16000.0f)
                 speechService?.startListening(this)
-                sendLog("Standby Hemat Daya. Panggil: 'Assist Wahyu'")
+                sendLog("Standby Aktif! Panggil: 'Assisten'")
             },
             { exception ->
                 sendLog("Gagal memuat model: ${exception.message}")
@@ -137,10 +142,13 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         val text = parseVoskJson(hypothesis)
         if (text.isEmpty()) return
 
-        if (!isAwake && hasWakeWord(text)) {
-            wakeUpAssistant()
-        } else if (isAwake) {
-            sendLog("ON -> Mendengar: $text")
+        if (!isAwake) {
+            sendLog("Standby dengar: \"$text\"")
+            if (hasWakeWord(text)) {
+                wakeUpAssistant()
+            }
+        } else {
+            sendLog("ON dengar: \"$text\"")
         }
     }
 
@@ -149,6 +157,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         if (text.isEmpty()) return
 
         if (!isAwake) {
+            sendLog("Standby hasil: \"$text\"")
             if (hasWakeWord(text)) {
                 wakeUpAssistant()
             }
@@ -164,7 +173,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             isAwake = false
             handler.removeCallbacks(sleepRunnable)
             speak("Siap, asisten istirahat")
-            sendLog("OFF (Standby panggil: 'Assist Wahyu')")
+            sendLog("OFF (Standby panggil: 'Assisten')")
             return
         }
 
@@ -180,7 +189,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     private fun wakeUpAssistant() {
         isAwake = true
         speak("Ya, siap")
-        sendLog("ON! Bebas ucapkan 'Buka [Aplikasi]' tanpa awalan lagi.")
+        sendLog("ON! Sekarang ucapkan 'Buka [Nama Aplikasi]'")
         resetIdleTimer()
     }
 
@@ -189,12 +198,13 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         handler.postDelayed(sleepRunnable, idleTimeoutMs)
     }
 
+    // Wake word cukup 1 kata: "Assisten" / "Assistant" / "Asisten" / "Assist"
     private fun hasWakeWord(text: String): Boolean {
-        return Regex("\\b(assist|asis|exist|a cyst|asisten)\\s+(wahyu|why you|wa you|value|wahoo)\\b").containsMatchIn(text)
+        return Regex("\\b(assistant|assisten|asisten|assist|asis|exist)\\b").containsMatchIn(text)
     }
 
     private fun stripWakeWord(text: String): String {
-        return text.replace(Regex("\\b(assist|asis|exist|a cyst|asisten)\\s+(wahyu|why you|wa you|value|wahoo)\\b"), "").trim()
+        return text.replace(Regex("\\b(assistant|assisten|asisten|assist|asis|exist)\\b"), "").trim()
     }
 
     private fun parseVoskJson(jsonStr: String?): String {
@@ -253,7 +263,6 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        // Cari di YouTube
         if (clean.contains("youtube") && (clean.startsWith("cari") || clean.startsWith("putar") || clean.startsWith("search"))) {
             val query = clean.replace(Regex("^(cariin|cari|putar|play|search)\\s+"), "")
                 .replace(Regex("\\s+(di\\s+)?(youtube|yt)$"), "").trim()
@@ -265,7 +274,6 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
-        // Maps / Rute
         if (clean.startsWith("arah ke") || clean.startsWith("rute ke") || clean.startsWith("lokasi ")) {
             val loc = clean.replace(Regex("^(arah ke|rute ke|lokasi)\\s+"), "").trim()
             speak("Mengarahkan ke $loc")
@@ -276,7 +284,6 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
-        // Buka Aplikasi Apa Saja (termasuk variasi fonetik en-us untuk "buka" seperti "book a" / "open")
         val openPrefix = Regex("^(buka|bukain|book a|book|jalankan|masuk|main|open)\\s+")
         if (openPrefix.containsMatchIn(clean)) {
             val targetName = clean.replace(openPrefix, "").trim()
