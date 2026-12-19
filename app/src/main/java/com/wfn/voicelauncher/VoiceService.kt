@@ -31,25 +31,29 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     private val installedApps = mutableMapOf<String, String>()
     private val handler = Handler(Looper.getMainLooper())
 
-    // Status ON/OFF Perintah
     private var isAwake = false
+    private val idleTimeoutMs = 120_000L
+
     private val sleepRunnable = Runnable {
-        isAwake = false
-        sendLog("OFF (Standby panggil: 'Assist Wahyu')")
+        if (isAwake) {
+            isAwake = false
+            speak("Mode tidur aktif")
+            sendLog("OFF (Standby panggil: 'Assist Wahyu')")
+        }
     }
 
-    // Matikan mic otomatis saat layar mati, nyalakan saat layar hidup
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     speechService?.setPause(true)
                     isAwake = false
-                    sendLog("Layar mati: Mic OFF total (Hemat Baterai)")
+                    handler.removeCallbacks(sleepRunnable)
+                    sendLog("Layar mati: Mic OFF total")
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     speechService?.setPause(false)
-                    sendLog("Standby panggil: 'Assist Wahyu'")
+                    sendLog(if (isAwake) "ON -> Silakan beri perintah" else "Standby panggil: 'Assist Wahyu'")
                 }
             }
         }
@@ -104,8 +108,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         val notification: Notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("WFN Smart Standby")
-            .setContentText("Panggil 'Assist Wahyu' untuk mengaktifkan")
+            .setContentTitle("WFN Smart Assistant")
+            .setContentText("Panggil 'Assist Wahyu' sekali untuk mengaktifkan")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)
             .build()
@@ -114,7 +118,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
     }
 
     private fun initOfflineVosk() {
-        sendLog("Menyiapkan mesin wake-word offline...")
+        sendLog("Menyiapkan mesin suara offline...")
         StorageService.unpack(this, "model-id", "model",
             { model ->
                 voskModel = model
@@ -124,7 +128,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
                 sendLog("Standby Hemat Daya. Panggil: 'Assist Wahyu'")
             },
             { exception ->
-                sendLog("Gagal memuat model suara: ${exception.message}")
+                sendLog("Gagal memuat model: ${exception.message}")
             }
         )
     }
@@ -133,13 +137,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         val text = parseVoskJson(hypothesis)
         if (text.isEmpty()) return
 
-        // Cek pemicu "assist wahyu" / "asis wahyu"
         if (!isAwake && hasWakeWord(text)) {
             wakeUpAssistant()
-            val afterWake = stripWakeWord(text)
-            if (afterWake.length > 3) {
-                sendLog("ON -> Mendengar: $afterWake")
-            }
         } else if (isAwake) {
             sendLog("ON -> Mendengar: $text")
         }
@@ -149,24 +148,27 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
         val text = parseVoskJson(hypothesis)
         if (text.isEmpty()) return
 
-        if (hasWakeWord(text)) {
-            val commandPart = stripWakeWord(text)
-            if (commandPart.isEmpty()) {
-                // User hanya bilang "Assist Wahyu" lalu jeda
+        if (!isAwake) {
+            if (hasWakeWord(text)) {
                 wakeUpAssistant()
-                speak("Ya?")
-            } else {
-                // User langsung menyambung: "Assist Wahyu buka ML"
-                processVoiceCommand(commandPart)
-                goBackToSleep()
             }
             return
         }
 
-        if (isAwake) {
-            processVoiceCommand(text)
-            goBackToSleep()
+        resetIdleTimer()
+
+        val cleanCmd = stripWakeWord(text)
+        if (cleanCmd.isEmpty()) return
+
+        if (Regex("^(tidur|matikan|istirahat|off|stop|berhenti|sleep)$").matches(cleanCmd)) {
+            isAwake = false
+            handler.removeCallbacks(sleepRunnable)
+            speak("Siap, asisten istirahat")
+            sendLog("OFF (Standby panggil: 'Assist Wahyu')")
+            return
         }
+
+        processVoiceCommand(cleanCmd)
     }
 
     override fun onFinalResult(hypothesis: String?) {}
@@ -177,22 +179,22 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
 
     private fun wakeUpAssistant() {
         isAwake = true
-        sendLog("ON! Silakan ucapkan perintah (6 detik)...")
-        handler.removeCallbacks(sleepRunnable)
-        handler.postDelayed(sleepRunnable, 6000) // Otomatis OFF lagi setelah 6 detik
+        speak("Ya, siap")
+        sendLog("ON! Bebas ucapkan 'Buka [Aplikasi]' tanpa awalan lagi.")
+        resetIdleTimer()
     }
 
-    private fun goBackToSleep() {
+    private fun resetIdleTimer() {
         handler.removeCallbacks(sleepRunnable)
-        handler.postDelayed(sleepRunnable, 1000)
+        handler.postDelayed(sleepRunnable, idleTimeoutMs)
     }
 
     private fun hasWakeWord(text: String): Boolean {
-        return Regex("\\b(assist|asis|asisten)\\s+wahyu\\b").containsMatchIn(text)
+        return Regex("\\b(assist|asis|exist|a cyst|asisten)\\s+(wahyu|why you|wa you|value|wahoo)\\b").containsMatchIn(text)
     }
 
     private fun stripWakeWord(text: String): String {
-        return text.replace(Regex(".*\\b(assist|asis|asisten)\\s+wahyu\\b"), "").trim()
+        return text.replace(Regex("\\b(assist|asis|exist|a cyst|asisten)\\s+(wahyu|why you|wa you|value|wahoo)\\b"), "").trim()
     }
 
     private fun parseVoskJson(jsonStr: String?): String {
@@ -222,19 +224,24 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             if (pkgName.contains("mobile.legends") || appName.contains("mobile legend")) {
                 installedApps["ml"] = pkgName
                 installedApps["emel"] = pkgName
+                installedApps["m l"] = pkgName
                 installedApps["mobile legend"] = pkgName
                 installedApps["mobile legends"] = pkgName
             }
             if (pkgName == "com.whatsapp") {
                 installedApps["wa"] = pkgName
+                installedApps["w a"] = pkgName
                 installedApps["whatsapp"] = pkgName
+                installedApps["what's up"] = pkgName
             }
             if (pkgName == "com.google.android.youtube") {
                 installedApps["yt"] = pkgName
                 installedApps["youtube"] = pkgName
+                installedApps["you tube"] = pkgName
             }
             if (pkgName.contains("freefire") || appName.contains("free fire")) {
                 installedApps["ff"] = pkgName
+                installedApps["f f"] = pkgName
                 installedApps["free fire"] = pkgName
             }
         }
@@ -246,8 +253,9 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             .replace(Regex("\\s+"), " ")
             .trim()
 
-        if (clean.contains("youtube") && (clean.startsWith("cari") || clean.startsWith("putar"))) {
-            val query = clean.replace(Regex("^(cariin|cari|putar|play)\\s+"), "")
+        // Cari di YouTube
+        if (clean.contains("youtube") && (clean.startsWith("cari") || clean.startsWith("putar") || clean.startsWith("search"))) {
+            val query = clean.replace(Regex("^(cariin|cari|putar|play|search)\\s+"), "")
                 .replace(Regex("\\s+(di\\s+)?(youtube|yt)$"), "").trim()
             speak("Mencari $query di YouTube")
             val ytIntent = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(query)}")).apply {
@@ -257,6 +265,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
+        // Maps / Rute
         if (clean.startsWith("arah ke") || clean.startsWith("rute ke") || clean.startsWith("lokasi ")) {
             val loc = clean.replace(Regex("^(arah ke|rute ke|lokasi)\\s+"), "").trim()
             speak("Mengarahkan ke $loc")
@@ -267,22 +276,26 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, RecognitionListener
             return
         }
 
-        val targetName = clean.replace(Regex("^(buka|bukain|jalankan|masuk|main)\\s+"), "").trim()
-        if (targetName.isEmpty()) return
+        // Buka Aplikasi Apa Saja (termasuk variasi fonetik en-us untuk "buka" seperti "book a" / "open")
+        val openPrefix = Regex("^(buka|bukain|book a|book|jalankan|masuk|main|open)\\s+")
+        if (openPrefix.containsMatchIn(clean)) {
+            val targetName = clean.replace(openPrefix, "").trim()
+            if (targetName.isEmpty()) return
 
-        val exactPkg = installedApps[targetName]
-        if (exactPkg != null) {
-            launchPackage(targetName, exactPkg)
-            return
-        }
+            val exactPkg = installedApps[targetName]
+            if (exactPkg != null) {
+                launchPackage(targetName, exactPkg)
+                return
+            }
 
-        val partialMatch = installedApps.entries.firstOrNull {
-            it.key.contains(targetName) || targetName.contains(it.key)
-        }
-        if (partialMatch != null) {
-            launchPackage(partialMatch.key, partialMatch.value)
-        } else {
-            speak("Aplikasi $targetName tidak ditemukan")
+            val partialMatch = installedApps.entries.firstOrNull {
+                it.key.contains(targetName) || targetName.contains(it.key)
+            }
+            if (partialMatch != null) {
+                launchPackage(partialMatch.key, partialMatch.value)
+            } else {
+                speak("Aplikasi $targetName tidak ditemukan")
+            }
         }
     }
 
