@@ -38,7 +38,7 @@ class VoiceService : Service(), TextToSpeech.OnInitListener, VoskListener {
     private val installedApps = mutableMapOf<String, String>()
     private val handler = Handler(Looper.getMainLooper())
     private var isAwake = false
-    private val idleTimeoutMs = 60_000L
+    private val idleTimeoutMs = 10_000L
 
     private val sleepRunnable = Runnable {
         if (isAwake) goBackToStandby("Mode tidur aktif")
